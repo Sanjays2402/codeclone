@@ -6,7 +6,7 @@ Fine-tunes a small code model on your own commits and serves it through an OpenA
 
 ## Set up and check
 
-You need Python 3.11 or newer.
+You need Python 3.11 or 3.12.
 
 ```bash
 pip install -e ".[dev]"
