@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Iterable, Iterator
+from collections.abc import Iterable, Iterator
 
 from .pairs import Pair
-
 
 _WS_RE = re.compile(r"\s+")
 
@@ -59,28 +58,32 @@ def _bands(sig: tuple[int, ...], bands: int = 16) -> list[tuple[int, tuple[int, 
 
 
 def minhash_dedupe(pairs: Iterable[Pair], threshold: float = 0.85) -> Iterator[Pair]:
-    """Drop near-duplicates by MinHash-LSH.
+    """Drop near-duplicates by MinHash-LSH, keeping the first retained match.
 
-    `threshold` is informational; the band/row split below targets ~0.85 Jaccard.
+    Shared bands identify candidates; their full signature agreement estimates
+    shingle Jaccard similarity. The threshold (0 to 1) applies to that estimate,
+    not exact Jaccard similarity. Candidate lookup and the estimate are both
+    probabilistic.
     """
-    del threshold
-    buckets: dict[tuple[int, tuple[int, ...]], int] = {}
-    keep_idx: set[int] = set()
+    if not 0 <= threshold <= 1:
+        raise ValueError("threshold must be between 0 and 1")
+    buckets: dict[tuple[int, tuple[int, ...]], list[int]] = {}
+    signatures: list[tuple[int, ...]] = []
     items: list[Pair] = []
-    for i, p in enumerate(pairs):
-        items.append(p)
+    for p in pairs:
         text = p.prefix + "\n" + p.completion
         sig = _minhash(_shingles(text))
         bands = _bands(sig)
-        match = False
+        # A retained signature may share several bands with this pair; compare it once.
+        candidates = {i for key in bands for i in buckets.get(key, [])}
+        if any(
+            sum(a == b for a, b in zip(sig, signatures[i], strict=True)) / len(sig) >= threshold
+            for i in candidates
+        ):
+            continue
+        i = len(signatures)
+        signatures.append(sig)
+        items.append(p)
         for key in bands:
-            if key in buckets:
-                match = True
-                break
-        if not match:
-            for key in bands:
-                buckets.setdefault(key, i)
-            keep_idx.add(i)
-    for i, p in enumerate(items):
-        if i in keep_idx:
-            yield p
+            buckets.setdefault(key, []).append(i)
+    yield from items
