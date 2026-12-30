@@ -30,3 +30,7 @@ jobs:
           cache: pip
       - run: pip install -e ".[dev]"
       - run: pytest -q
+        env:
+          NO_COLOR: "1"
+          TERM: dumb
+          COLUMNS: "200"
