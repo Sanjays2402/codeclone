@@ -25,7 +25,9 @@ autocomplete.
 used by `services/eval`. Not the canonical 164-problem HumanEval.
 
 **MinHash dedupe.** Locality-sensitive hashing for near-duplicate text
-detection. Used by `data.dedupe: minhash`.
+detection. Used by `data.dedupe: minhash`. Shared hash bands identify
+candidates; estimated Jaccard similarity must meet the threshold (default 0.85)
+before a later pair is dropped. The estimate is probabilistic.
 
 **Pair.** A row in the training dataset: `(prefix, completion)` with
 provenance. Schema: `packages/dataset/codeclone_dataset/pairs.py`.
