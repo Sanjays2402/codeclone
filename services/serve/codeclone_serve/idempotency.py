@@ -26,13 +26,14 @@ or replay.
 Storage is a small JSON-on-disk dict guarded by a thread lock. That keeps
 the surface area tiny (no Redis dep) while still surviving process restarts,
 which is what auditors care about. Expired entries are evicted lazily on
-read.
+lookup and all expired entries are pruned on each write.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -154,6 +155,15 @@ class IdempotencyStore:
         # (lowercase DNS-label-ish) so they cannot contain colons.
         return f"{tenant}:{key}"
 
+    def _is_expired(self, entry: Any, now: float) -> bool:
+        if not isinstance(entry, dict) or isinstance(entry.get("created_at"), bool):
+            return True
+        try:
+            created_at = float(entry["created_at"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return True
+        return not math.isfinite(created_at) or now - created_at > self._ttl
+
     # ---- public API ----
     def lookup(
         self, tenant: str, key: str, body_fingerprint: str
@@ -161,12 +171,10 @@ class IdempotencyStore:
         with self._lock:
             data = self._load()
             ck = self._composite_key(tenant, key)
-            entry = data.get(ck)
-            if entry is None:
+            if ck not in data:
                 return None
-            # TTL eviction. We rewrite to disk so the file does not grow
-            # unboundedly across long-lived processes.
-            if (time.time() - float(entry.get("created_at", 0))) > self._ttl:
+            entry = data[ck]
+            if self._is_expired(entry, time.time()):
                 data.pop(ck, None)
                 self._save(data)
                 return None
@@ -196,13 +204,18 @@ class IdempotencyStore:
         headers: dict[str, str],
     ) -> None:
         with self._lock:
-            data = self._load()
+            now = time.time()
+            data = {
+                ck: entry
+                for ck, entry in self._load().items()
+                if not self._is_expired(entry, now)
+            }
             ck = self._composite_key(tenant, key)
             data[ck] = {
                 "status": int(status),
                 "body": body,
                 "headers": {k.lower(): v for k, v in headers.items()},
                 "body_fingerprint": body_fingerprint,
-                "created_at": time.time(),
+                "created_at": now,
             }
             self._save(data)
