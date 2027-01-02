@@ -31,13 +31,15 @@ class _HFAdapter:
         self._t = hf_tok
 
     def encode(self, text: str) -> list[int]:
-        # tokenizers.Tokenizer
-        if hasattr(self._t, "encode") and hasattr(self._t, "decode"):
-            enc = self._t.encode(text)
-            if hasattr(enc, "ids"):
-                return list(enc.ids)
-            return list(enc)
-        return []  # pragma: no cover
+        if not callable(getattr(self._t, "encode", None)) or not callable(
+            getattr(self._t, "decode", None)
+        ):
+            raise TypeError("Tokenizer must provide encode and decode")
+        enc = self._t.encode(text)
+        ids = getattr(enc, "ids", enc)
+        if not isinstance(ids, (list, tuple)) or not all(isinstance(i, int) for i in ids):
+            raise TypeError(f"Unexpected tokenizer encode result: {type(enc).__name__}")
+        return list(ids)
 
     def decode(self, ids: list[int]) -> str:
         return self._t.decode(ids)
@@ -64,6 +66,9 @@ def build_tokenizer(name_or_path: str) -> Tokenizer:
 
         try:
             tok = HFTokenizer.from_pretrained(name_or_path)
+            # Tokenizers 1.x separates the editable definition from its compiled encoder.
+            if hasattr(tok, "compile"):
+                tok = tok.compile()
             return Tokenizer(impl=_HFAdapter(tok), name=name_or_path)
         except Exception:
             pass
