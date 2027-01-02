@@ -45,6 +45,10 @@ testable. There are six logical layers:
    `eval_report.json`.
 5. `serve` exposes `/v1/chat/completions`, `/v1/completions`, and `/v1/models`
    on port 7461 with API-key auth, optional OTel, and Prometheus metrics.
+   Each app runs one generation at a time, including streamed responses. Model
+   work runs off the event loop so health checks can still respond. Cancelling
+   a request cannot interrupt a synchronous model call already in progress;
+   the next generation waits for that call to finish.
 
 ### Failure surfaces and degradation
 

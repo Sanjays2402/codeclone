@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Generator
+from contextlib import suppress
 from pathlib import Path
 
+from anyio import CancelScope
 from codeclone_config.logging import configure_logging, get_logger
 from codeclone_config.settings import get_settings
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -25,7 +28,7 @@ from .audit import AuditMiddleware, build_sink_from_env, verify_chain
 from .auth import (
     Principal,
     require_scope,
-    verify_api_key,  # noqa: F401  (re-exported for back-compat)
+    verify_api_key,
 )
 from .data_lifecycle import register as register_data_lifecycle
 from .idempotency import (
@@ -37,16 +40,16 @@ from .idempotency import (
     validate_key,
 )
 from .ip_allowlist import IpAllowlistMiddleware, parse_policy
-from .redaction import (
-    EnforcementOutcome,
-    RedactionPolicy,
-    enforce as redact_enforce,
-    parse_overrides as parse_redact_overrides,
-)
 from .model_handle import ModelHandle, load_handle
 from .quota import QuotaMiddleware, QuotaStore, parse_overrides
 from .ratelimit import RateLimitMiddleware, TokenBucketLimiter
 from .readiness import ReadinessProbe
+from .redaction import (
+    EnforcementOutcome,
+    RedactionPolicy,
+)
+from .redaction import enforce as redact_enforce
+from .redaction import parse_overrides as parse_redact_overrides
 from .request_id import RequestIdMiddleware
 from .schemas import (
     ChatCompletionChoice,
@@ -363,8 +366,6 @@ def create_app(model_dir: str | Path | None = None, model_name: str | None = Non
     # Returns the caller's current monthly request usage. Admin scope can
     # introspect any tenant via ``?tenant=...``; non-admin callers can only
     # see their own tenant, which prevents cross-tenant disclosure.
-    from .auth import verify_api_key
-
     @app.get("/v1/quota")
     def quota_status(
         request: Request,
@@ -451,6 +452,10 @@ def create_app(model_dir: str | Path | None = None, model_name: str | None = Non
     def list_models() -> ModelList:
         return ModelList(data=[ModelCard(id=handle.name), ModelCard(id="codeclone")])
 
+    # One handle per app. Serialize lookup through storage, so a concurrent
+    # retry sees the first response before it can start another generation.
+    model_lock = asyncio.Lock()
+
     # ---------------- /v1/chat/completions ----------------
 
     @app.post("/v1/chat/completions", dependencies=[Depends(require_scope("infer"))])
@@ -459,6 +464,13 @@ def create_app(model_dir: str | Path | None = None, model_name: str | None = Non
         request: Request,
         principal: Principal = Depends(verify_api_key),
     ):
+        if req.stream:
+            # SSE starts model work only when the response is consumed.
+            return _chat_completions(req, request, principal)
+        async with model_lock:
+            return await _worker(_chat_completions, req, request, principal)
+
+    def _chat_completions(req: ChatCompletionRequest, request: Request, principal: Principal):
         if req.n != 1:
             raise HTTPException(400, "n must be 1")
         # ---- idempotency: replay or short-circuit before model work ----
@@ -478,13 +490,13 @@ def create_app(model_dir: str | Path | None = None, model_name: str | None = Non
         )
         if outcome.blocked:
             return _redaction_blocked_response(outcome)
-        for m, new_text in zip(req.messages, outcome.rewritten):
+        for m, new_text in zip(req.messages, outcome.rewritten, strict=False):
             m.content = new_text
         prompt = _render_messages(req.messages)
         stop_list = [req.stop] if isinstance(req.stop, str) else (req.stop or None)
         cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         if req.stream:
-            resp = _sse_chat_stream(handle, cid, req, prompt, stop_list)
+            resp = _sse_chat_stream(model_lock, handle, cid, req, prompt, stop_list)
             _attach_redaction_header(resp, outcome)
             return resp
         text = handle.generate(
@@ -525,6 +537,13 @@ def create_app(model_dir: str | Path | None = None, model_name: str | None = Non
         request: Request,
         principal: Principal = Depends(verify_api_key),
     ):
+        if req.stream:
+            # SSE starts model work only when the response is consumed.
+            return _completions(req, request, principal)
+        async with model_lock:
+            return await _worker(_completions, req, request, principal)
+
+    def _completions(req: CompletionRequest, request: Request, principal: Principal):
         if req.n != 1:
             raise HTTPException(400, "n must be 1")
         idem = _idempotency_precheck(
@@ -533,10 +552,7 @@ def create_app(model_dir: str | Path | None = None, model_name: str | None = Non
         )
         if isinstance(idem, JSONResponse):
             return idem
-        if isinstance(req.prompt, list):
-            prompt_parts = list(req.prompt)
-        else:
-            prompt_parts = [req.prompt]
+        prompt_parts = list(req.prompt) if isinstance(req.prompt, list) else [req.prompt]
         fim_prefix = req.fim_prefix
         fim_suffix = req.fim_suffix
         # Apply redaction across every prompt fragment + FIM segments so a
@@ -577,7 +593,7 @@ def create_app(model_dir: str | Path | None = None, model_name: str | None = Non
         stop_list = [req.stop] if isinstance(req.stop, str) else (req.stop or None)
         cid = f"cmpl-{uuid.uuid4().hex[:24]}"
         if req.stream:
-            resp = _sse_text_stream(handle, cid, req, prompt, stop_list)
+            resp = _sse_text_stream(model_lock, handle, cid, req, prompt, stop_list)
             _attach_redaction_header(resp, outcome)
             return resp
         text = handle.generate(
@@ -845,10 +861,47 @@ def _find_quota_middleware(app: FastAPI):
     )
 
 
-# ---------------- streaming helpers ----------------
+# ---------------- inference helpers ----------------
+
+
+async def _worker(func, *args):
+    """Do not release the model to another request while a cancelled call still runs."""
+    work = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # A synchronous backend cannot be interrupted in the middle of a call.
+        with CancelScope(shield=True):
+            while not work.done():
+                # A second Task.cancel() can still arrive outside AnyIO.
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(work)
+        raise
+
+
+class _ModelStreamResponse(EventSourceResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Older SSE releases can leave the iterator suspended at yield
+            # on disconnect. Always exit its model lock before returning.
+            await self.body_iterator.aclose()
+
+
+async def _stream_model(
+    model_lock: asyncio.Lock, chunks: Generator[dict, None, None]
+) -> AsyncIterator[dict]:
+    async with model_lock:
+        try:
+            while (chunk := await _worker(next, chunks, None)) is not None:
+                yield chunk
+        finally:
+            chunks.close()
 
 
 def _sse_chat_stream(
+    model_lock: asyncio.Lock,
     handle: ModelHandle,
     cid: str,
     req: ChatCompletionRequest,
@@ -857,7 +910,7 @@ def _sse_chat_stream(
 ):
     model = req.model or handle.name
 
-    async def _gen() -> AsyncIterator[dict]:
+    def _gen() -> Generator[dict, None, None]:
         first = ChatCompletionStreamChunk(
             id=cid,
             model=model,
@@ -900,10 +953,11 @@ def _sse_chat_stream(
         yield {"data": last.model_dump_json()}
         yield {"data": "[DONE]"}
 
-    return EventSourceResponse(_gen())
+    return _ModelStreamResponse(_stream_model(model_lock, _gen()))
 
 
 def _sse_text_stream(
+    model_lock: asyncio.Lock,
     handle: ModelHandle,
     cid: str,
     req: CompletionRequest,
@@ -912,7 +966,7 @@ def _sse_text_stream(
 ):
     model = req.model or handle.name
 
-    async def _gen() -> AsyncIterator[dict]:
+    def _gen() -> Generator[dict, None, None]:
         for piece in handle.stream(
             prompt,
             max_tokens=min(req.max_tokens, get_settings().max_tokens),
@@ -937,4 +991,4 @@ def _sse_text_stream(
         yield {"data": json.dumps(payload)}
         yield {"data": "[DONE]"}
 
-    return EventSourceResponse(_gen())
+    return _ModelStreamResponse(_stream_model(model_lock, _gen()))
