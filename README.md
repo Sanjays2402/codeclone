@@ -2355,6 +2355,8 @@ The OTLP HTTP exporter package (`opentelemetry-exporter-otlp-proto-http`) is dec
 | `SENTRY_TRACES_SAMPLE_RATE` | `0.0` | Performance trace sampling rate, `0.0` to `1.0`. Start at `0.05` in production. |
 | `SENTRY_SEND_DEFAULT_PII` | `false` | Leave off; auth headers are already scrubbed regardless. |
 
+Sentry SDK 2.x uses endpoint names for transactions; 3.x uses its route-based names. On 3.x the PII setting controls explicit data collection options instead of the removed SDK flag. Outgoing HTTP bodies and MCP payloads are not collected, and cookie collection is off unless PII is enabled.
+
 **Audit log.** Every request handled by the serve API (other than `/healthz`, `/readyz`, `/metrics`, `/favicon.ico`) is appended as one JSON line to `CODECLONE_AUDIT_LOG_PATH` (default `./runs/audit.log`). The middleware is implemented at the ASGI layer so it does not buffer streaming responses (SSE). Each record carries:
 
 | Field | Meaning |

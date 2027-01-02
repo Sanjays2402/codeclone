@@ -77,17 +77,43 @@ def init_sentry(settings: Settings) -> bool:
         return False
 
     try:
+        # SDK 3 removed endpoint-style transaction naming and send_default_pii.
+        # Use explicit collection rules rather than its broad data defaults.
+        if sentry_sdk.VERSION.startswith("2."):
+            integrations = [
+                StarletteIntegration(transaction_style="endpoint"),
+                FastApiIntegration(transaction_style="endpoint"),
+            ]
+            privacy_options: dict[str, Any] = {"send_default_pii": settings.sentry_send_default_pii}
+        else:
+            integrations = [StarletteIntegration(), FastApiIntegration()]
+            pii = settings.sentry_send_default_pii
+            terms = [] if pii else ["forwarded", "-ip", "remote-", "via", "-user"]
+            privacy_options = {
+                "data_collection": {
+                    "user_info": pii,
+                    "cookies": {"mode": "denylist" if pii else "off"},
+                    "http_headers": {"request": {"mode": "denylist", "terms": [*terms, "cookie"]}},
+                    "url_query_params": {"mode": "denylist", "terms": terms},
+                    "http_bodies": ["incoming_request"],
+                    "graphql": {"document": pii, "variables": pii},
+                    "gen_ai": {"inputs": pii, "outputs": pii},
+                    "database_query_data": pii,
+                    "queues": pii,
+                    "mcp": {"inputs": False, "outputs": False},
+                    "stack_frame_variables": True,
+                    "frame_context_lines": 5,
+                },
+            }
+
         sentry_sdk.init(
             dsn=dsn,
             environment=settings.sentry_environment,
             release=settings.sentry_release,
             traces_sample_rate=settings.sentry_traces_sample_rate,
-            send_default_pii=settings.sentry_send_default_pii,
-            integrations=[
-                StarletteIntegration(transaction_style="endpoint"),
-                FastApiIntegration(transaction_style="endpoint"),
-            ],
+            integrations=integrations,
             before_send=_scrub_event,
+            **privacy_options,
         )
         sentry_sdk.set_tag("service", settings.otel_service)
     except Exception as e:  # pragma: no cover - defensive
